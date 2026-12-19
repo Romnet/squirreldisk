@@ -1,4 +1,8 @@
 {
+  "Largest files": "가장 큰 파일",
+  "Top 100": "상위 100개",
+  "File changed or missing. Rescan the folder.": "파일이 변경되었거나 없습니다. 폴더를 다시 스캔하세요.",
+  "Folders": "폴더",
   "See what's using your disk space, and clean it up safely.": "디스크 공간을 무엇이 차지하는지 확인하고 안전하게 정리하세요.",
   "DISKS": "디스크",
   "No disks found": "디스크를 찾을 수 없음",

@@ -1,4 +1,8 @@
 {
+  "Largest files": "Größte Dateien",
+  "Top 100": "Top 100",
+  "File changed or missing. Rescan the folder.": "Datei geändert oder nicht gefunden. Ordner erneut scannen.",
+  "Folders": "Ordner",
   "See what's using your disk space, and clean it up safely.": "Sehen Sie, was Ihren Speicherplatz belegt, und räumen Sie sicher auf.",
   "DISKS": "LAUFWERKE",
   "No disks found": "Keine Laufwerke gefunden",

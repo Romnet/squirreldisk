@@ -6,12 +6,14 @@
 //! center while the scan is running.
 
 use super::{platform, Progress, ScanHandle, ScanLimits, SharedTree};
-use crate::tree::{Kind, Source, Tree, F_DENIED, F_DONE, F_EXPANDABLE, NONE};
-use std::collections::{HashSet, VecDeque};
+use crate::tree::{FileStamp, Kind, Source, Tree, F_DENIED, F_DONE, F_EXPANDABLE, NONE};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
+
+const TOP: usize = 100;
 
 pub const SMALL_FILES_NAME: &str = "\u{2026}";
 
@@ -30,20 +32,68 @@ struct Ctx {
 struct Listing {
     dirs: Vec<(String, u64)>,
     mounts: Vec<String>,
-    files: Vec<(String, u64)>,
+    visible: Vec<(OsString, u64)>,
+    files: Vec<(OsString, u64)>,
     small_size: u64,
     small_count: u32,
     denied: bool,
 }
 
+// Split off the largest entries without sorting the whole directory.
+fn take_largest(files: &mut Vec<(OsString, u64)>, limit: usize, min_size: u64) -> Vec<(OsString, u64)> {
+    let order = |a: &(OsString, u64), b: &(OsString, u64)| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0));
+    let keep = if min_size == 0 { limit.min(files.len()) } else { files.iter().filter(|f| f.1 >= min_size).take(limit).count() };
+    let mut selected = split_largest(files, keep, order);
+    // Only re-partition if a chosen name cannot be represented in the tree.
+    if selected.iter().any(|f| f.0.to_str().is_none()) {
+        files.append(&mut selected);
+        let keep = files.iter().filter(|f| f.1 >= min_size && f.0.to_str().is_some()).take(limit).count();
+        selected = split_largest(files, keep, |a, b| {
+            a.0.to_str().is_some().cmp(&b.0.to_str().is_some()).then_with(|| order(a, b))
+        });
+    }
+    selected
+}
+
+fn split_largest(files: &mut Vec<(OsString, u64)>, limit: usize, cmp: impl FnMut(&(OsString, u64), &(OsString, u64)) -> std::cmp::Ordering) -> Vec<(OsString, u64)> {
+    if limit >= files.len() { return std::mem::take(files); }
+    if limit == 0 { return Vec::new(); }
+    let split = files.len() - limit;
+    files.select_nth_unstable_by(split, cmp);
+    files.split_off(split)
+}
+
 impl Listing {
-    fn files_total(&self) -> (u64, u32) {
-        let s: u64 = self.files.iter().map(|f| f.1).sum::<u64>() + self.small_size;
-        (s, self.files.len() as u32 + self.small_count)
+    // Match existing files before discarding names outside the ranking.
+    fn compact(&mut self, visible: usize) {
+        self.small_count = self.files.len() as u32;
+        self.small_size = self.files.iter().map(|f| f.1).sum();
+        // Visible files already occupy the first places in this folder.
+        let limit = if cfg!(any(feature = "gui", test)) { TOP.saturating_sub(visible) } else { 0 };
+        self.files = take_largest(&mut self.files, limit, 0);
+    }
+
+    fn insert_entries(self, t: &mut Tree, dir: u32, expandable: bool) {
+        for name in self.mounts { t.add_child(dir, &name, Kind::Mount, 0, 0); }
+        let count = self.visible.len() as u32 + self.small_count;
+        let mut bytes = self.small_size;
+        for (name, size) in self.visible {
+            t.add_child(dir, name.to_str().unwrap(), Kind::File, size, 1);
+            bytes += size;
+        }
+        if self.small_count > 0 {
+            let id = t.add_child(dir, SMALL_FILES_NAME, Kind::SmallFiles, self.small_size, self.small_count);
+            if expandable { t.get_mut(id).flags |= F_EXPANDABLE; }
+            let mut folded = Vec::with_capacity(self.files.len());
+            folded.extend(self.files.into_iter().filter(|f| f.1 > 0)
+                .map(|(name, size)| (name.into_string().unwrap().into_boxed_str(), size)));
+            if !folded.is_empty() { t.folded.insert(id, folded); }
+        }
+        if count > 0 { t.add_size(dir, bytes as i64, count as i64); }
     }
 }
 
-fn list_dir(path: &Path, ctx: &Ctx, all_files: bool) -> Listing {
+fn list_dir(path: &Path, ctx: &Ctx, existing: Option<&HashSet<String>>) -> Listing {
     let mut out = Listing::default();
     let mut files: Vec<(OsString, u64)> = Vec::new();
     let mut nfiles = 0u64;
@@ -60,20 +110,13 @@ fn list_dir(path: &Path, ctx: &Ctx, all_files: bool) -> Listing {
     ctx.progress.files.fetch_add(nfiles, Ordering::Relaxed);
     ctx.progress.bytes.fetch_add(bytes, Ordering::Relaxed);
 
-    // Keep only the biggest files as individual nodes.
-    let max = if all_files { 5000 } else { ctx.limits.max_files_per_dir };
-    let keep_min = if all_files { 0 } else { ctx.limits.keep_min };
-    if files.len() > max {
-        files.select_nth_unstable_by(max, |a, b| b.1.cmp(&a.1));
-    }
-    for (i, (name, size)) in files.into_iter().enumerate() {
-        if i < max && size >= keep_min {
-            out.files.push((name.to_string_lossy().into_owned(), size));
-        } else {
-            out.small_size += size;
-            out.small_count += 1;
-        }
-    }
+    let limits = if let Some(names) = existing {
+        out.mounts.clear();
+        files.retain(|(name, _)| !name.to_str().is_some_and(|n| names.contains(n)));
+        ScanLimits { keep_min: 1, max_files_per_dir: 5000 }
+    } else { ctx.limits };
+    out.visible = take_largest(&mut files, limits.max_files_per_dir, limits.keep_min);
+    out.files = files;
     out
 }
 
@@ -184,32 +227,21 @@ fn gather_std(path: &Path, ctx: &Ctx, out: &mut Listing, files: &mut Vec<(OsStri
     true
 }
 
-fn insert_listing(tree: &mut Tree, node: u32, l: &Listing) -> Vec<(u32, String)> {
+fn insert_listing(tree: &mut Tree, node: u32, mut l: Listing) -> Vec<(u32, String)> {
     let mut new_dirs = Vec::with_capacity(l.dirs.len());
     let mut total = 0u64;
-    for (name, own) in &l.dirs {
-        let id = tree.add_child(node, name, Kind::Dir, *own, 0);
+    for (name, own) in l.dirs.drain(..) {
+        let id = tree.add_child(node, &name, Kind::Dir, own, 0);
         total += own;
-        new_dirs.push((id, name.clone()));
+        new_dirs.push((id, name));
     }
-    for name in &l.mounts {
-        tree.add_child(node, name, Kind::Mount, 0, 0);
-    }
-    for (name, size) in &l.files {
-        tree.add_child(node, name, Kind::File, *size, 1);
-    }
-    if l.small_count > 0 {
-        let id = tree.add_child(node, SMALL_FILES_NAME, Kind::SmallFiles, l.small_size, l.small_count);
-        tree.get_mut(id).flags |= F_EXPANDABLE;
-    }
-    let (fs, fc) = l.files_total();
-    total += fs;
-    tree.add_size(node, total as i64, fc as i64);
+    if total > 0 { tree.add_size(node, total as i64, 0); }
     let n = tree.get_mut(node);
     n.flags |= F_DONE;
     if l.denied {
         n.flags |= F_DENIED;
     }
+    l.insert_entries(tree, node, true);
     new_dirs
 }
 
@@ -241,7 +273,8 @@ fn worker(tree: &SharedTree, q: &Queue, ctx: &Ctx) {
         let wid = std::thread::current().id().as_u64_compat();
         ctx.progress.inflight.lock().unwrap().push((wid, path.to_string_lossy().into_owned(), std::time::Instant::now()));
         // A bug in one directory must never hang the whole scan.
-        let listing = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| list_dir(&path, ctx, false))).unwrap_or_else(|_| Listing { denied: true, ..Default::default() });
+        let mut listing = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| list_dir(&path, ctx, None))).unwrap_or_else(|_| Listing { denied: true, ..Default::default() });
+        listing.compact(listing.visible.len());
         ctx.progress.dirs.fetch_add(1, Ordering::Relaxed);
         ctx.progress.inflight.lock().unwrap().retain(|e| e.0 != wid);
         let new_dirs = {
@@ -249,7 +282,7 @@ fn worker(tree: &SharedTree, q: &Queue, ctx: &Ctx) {
             if !t.is_alive(node) {
                 Vec::new()
             } else {
-                insert_listing(&mut t, node, &listing)
+                insert_listing(&mut t, node, listing)
             }
         };
         let mut st = q.state.lock().unwrap();
@@ -358,105 +391,176 @@ fn quiet_ctx(root: &Path) -> Ctx {
     }
 }
 
+pub struct Largest {
+    pub node: u32,
+    pub version: u64,
+    pub rows: Vec<RankedFile>,
+}
+
+pub struct RankedFile {
+    pub node: u32,   // file or its SmallFiles group
+    pub branch: u32, // direct child of the active folder, for chart colour
+    pub path: PathBuf,
+    pub size: u64,
+}
+
+impl Largest {
+    pub fn new(t: &Tree, node: u32) -> Self {
+        use std::cmp::Reverse;
+        // Name and parent break ties even when a file leaves its group.
+        let mut top: Vec<(Reverse<u64>, &str, u32, u32, u32)> = Vec::with_capacity(TOP + 1);
+        let mut stack = vec![(node, NONE)];
+        while let Some((dir, branch)) = stack.pop() {
+            for id in t.children(dir) {
+                let n = t.get(id);
+                if n.size == 0 || (top.len() == TOP && Reverse(n.size) > top[TOP - 1].0) { continue; }
+                let branch = if dir == node { id } else { branch };
+                let mut offer = |name, size| {
+                    let key = (Reverse(size), name, dir, id, branch);
+                    if top.len() == TOP && key >= top[TOP - 1] { return; }
+                    top.insert(top.partition_point(|r| r < &key), key);
+                    top.truncate(TOP);
+                };
+                match n.kind {
+                    Kind::Dir => stack.push((id, branch)),
+                    Kind::File => offer(n.name.as_ref(), n.size),
+                    Kind::SmallFiles => {
+                        for (name, size) in t.folded.get(&id).into_iter().flatten() {
+                            offer(name.as_ref(), *size);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let rows = top.into_iter().map(|(Reverse(size), name, dir, node, branch)| {
+            RankedFile { node, branch, path: t.path_buf(dir).join(name), size }
+        }).collect();
+        Self { node, version: t.version, rows }
+    }
+}
+
+/// Deleting a ranked file may bring a previously omitted file into the top.
+pub fn refill_after_delete(t: &Tree, id: u32) -> Option<u32> {
+    if !t.is_alive(id) || t.get(id).kind != Kind::File { return None; }
+    let dir = t.get(id).parent;
+    let group = t.children(dir).find(|&c| t.get(c).kind == Kind::SmallFiles)?;
+    let count = t.folded.get(&group).map_or(0, Vec::len);
+    (count < TOP && count < t.get(group).files as usize).then_some(dir)
+}
+
+impl RankedFile {
+    /// Split out just the chosen file without changing the directory totals.
+    pub fn resolve(&self, tree: &SharedTree) -> Option<u32> {
+        let (stamp, md) = FileStamp::inspect(&self.path)?;
+        if platform::info(&md, &self.path).alloc != self.size {
+            return None;
+        }
+        let mut t = tree.write().unwrap();
+        if !t.is_alive(self.node) { return None; }
+        let n = t.get(self.node);
+        if n.kind == Kind::File {
+            if n.size != self.size || t.path_buf(self.node) != self.path
+                || t.pinned.get(&self.node).is_some_and(|old| *old != stamp) { return None; }
+            t.pinned.insert(self.node, stamp);
+            return Some(self.node);
+        }
+        let parent = n.parent;
+        let name = self.path.file_name()?.to_str()?;
+        let files = t.folded.get_mut(&self.node)?;
+        let index = files.iter().position(|(n, size)| n.as_ref() == name && *size == self.size)?;
+        files.swap_remove(index);
+        let group = t.get_mut(self.node);
+        group.size -= self.size;
+        group.files -= 1;
+        if group.files == 0 { t.remove(self.node); }
+        let id = t.add_child(parent, name, Kind::File, self.size, 1);
+        t.pinned.insert(id, stamp);
+        Some(id)
+    }
+}
+
 /// Replaces a "small files" aggregate with the actual files of its directory.
 pub fn expand_small(tree: &SharedTree, small: u32) -> bool {
-    let (dir, path) = {
+    let (dir, path, existing, count) = {
         let t = tree.read().unwrap();
         if !t.is_alive(small) || t.get(small).kind != Kind::SmallFiles || !t.source.is_local() {
             return false;
         }
         let dir = t.get(small).parent;
-        (dir, t.path_buf(dir))
+        let names = t.children(dir).map(|c| t.get(c)).filter(|n| n.kind == Kind::File).map(|n| n.name.to_string()).collect();
+        (dir, t.path_buf(dir), names, t.get(small).files)
     };
-    let ctx = quiet_ctx(&path);
-    let listing = list_dir(&path, &ctx, true);
+    let mut listing = list_dir(&path, &quiet_ctx(&path), Some(&existing));
+    listing.compact(listing.visible.len());
     let mut t = tree.write().unwrap();
-    if !t.is_alive(dir) {
+    if listing.denied || !t.is_alive(small) || t.get(small).files != count {
         return false;
     }
-    let existing: HashSet<String> =
-        t.children(dir).filter(|c| t.get(*c).kind == Kind::File).map(|c| t.get(c).name.to_string()).collect();
     t.remove(small);
-    let mut rest_size = listing.small_size;
-    let mut rest_count = listing.small_count;
-    for (name, size) in &listing.files {
-        if existing.contains(name) {
-            continue;
-        }
-        if *size == 0 {
-            rest_count += 1;
-            continue;
-        }
-        t.add_child_sized(dir, name, Kind::File, *size, 1);
-    }
-    if rest_count > 0 {
-        let id = t.add_child_sized(dir, SMALL_FILES_NAME, Kind::SmallFiles, rest_size, rest_count);
-        t.get_mut(id).flags &= !F_EXPANDABLE;
-        rest_size = 0;
-    }
-    let _ = rest_size;
+    listing.insert_entries(&mut t, dir, false);
     true
 }
 
 /// Re-lists a directory after a filesystem change and patches the tree.
 /// Sub-directories that still exist are kept as they are; new ones are scanned.
 pub fn refresh_dir(tree: &SharedTree, dir: u32) {
-    let path = {
+    let (path, mut old_dirs) = {
         let t = tree.read().unwrap();
-        if !t.is_alive(dir) || t.get(dir).kind != Kind::Dir {
-            return;
-        }
-        t.path_buf(dir)
+        if !t.is_alive(dir) || t.get(dir).kind != Kind::Dir { return; }
+        let known: HashMap<_, _> = t.children(dir).filter(|&id| t.get(id).kind == Kind::Dir)
+            .map(|id| (t.get(id).name.clone(), id)).collect();
+        (t.path_buf(dir), known)
     };
-    if !path.exists() {
+    if matches!(path.try_exists(), Ok(false)) {
         tree.write().unwrap().remove(dir);
         return;
     }
-    let ctx = quiet_ctx(&path);
-    let listing = list_dir(&path, &ctx, false);
+    let mut listing = list_dir(&path, &quiet_ctx(&path), None);
+    if listing.denied { return; }
     // Scan newly created sub-directories outside the lock.
-    let known: HashSet<String> = {
-        let t = tree.read().unwrap();
-        t.children(dir).filter(|c| t.get(*c).kind == Kind::Dir).map(|c| t.get(c).name.to_string()).collect()
-    };
     let mut new_trees = Vec::new();
-    for (name, _) in &listing.dirs {
-        if !known.contains(name) {
-            let sub = scan_blocking(&path.join(name), ScanLimits::default(), Arc::new(Progress::default()));
-            new_trees.push((name.clone(), sub));
+    for (name, _) in listing.dirs.drain(..) {
+        if old_dirs.remove(name.as_str()).is_none() {
+            let sub = scan_blocking(&path.join(&name), ScanLimits::default(), Arc::default());
+            new_trees.push((name, sub));
         }
     }
     let mut t = tree.write().unwrap();
     if !t.is_alive(dir) {
         return;
     }
-    let listed: HashSet<&str> = listing.dirs.iter().map(|d| d.0.as_str()).collect();
-    let children: Vec<u32> = t.children(dir).collect();
-    for c in children {
-        let n = t.get(c);
-        let drop = match n.kind {
-            Kind::Dir => !listed.contains(&*n.name),
-            Kind::File | Kind::SmallFiles | Kind::Mount | Kind::Link => true,
-            Kind::Hidden => false,
-        };
-        if drop {
-            t.remove(c);
+    // Keep normal visible files and explicitly selected files, not every former top entry.
+    let mut removed: Vec<_> = old_dirs.into_values().collect();
+    let mut files = HashMap::new();
+    for id in t.children(dir) {
+        let n = t.get(id);
+        match n.kind {
+            Kind::File => { files.insert(n.name.as_ref(), id); }
+            Kind::SmallFiles | Kind::Mount | Kind::Link => removed.push(id),
+            Kind::Dir | Kind::Hidden => {}
         }
     }
-    for name in &listing.mounts {
-        t.add_child(dir, name, Kind::Mount, 0, 0);
-    }
-    for (name, size) in &listing.files {
-        t.add_child_sized(dir, name, Kind::File, *size, 1);
-    }
-    if listing.small_count > 0 {
-        let id = t.add_child_sized(dir, SMALL_FILES_NAME, Kind::SmallFiles, listing.small_size, listing.small_count);
-        t.get_mut(id).flags |= F_EXPANDABLE;
-    }
+    let mut is_new = |(name, size): &(OsString, u64), visible| {
+        let Some(id) = name.to_str().and_then(|n| files.remove(n)) else { return true };
+        let keep = match t.pinned.get(&id) {
+            Some(stamp) => FileStamp::read(&path.join(name)) == Some(*stamp),
+            None => visible,
+        };
+        if keep && t.get(id).size == *size { return false; }
+        removed.push(id);
+        true
+    };
+    let visible = listing.visible.len();
+    listing.visible.retain(|f| is_new(f, true));
+    listing.files.retain(|f| is_new(f, false));
+    listing.compact(visible);
+    removed.extend(files.into_values());
+    for id in removed { t.remove(id); }
+    listing.insert_entries(&mut t, dir, true);
     for (name, sub) in new_trees {
         t.graft(dir, &sub, &name);
     }
-    let _ = NONE;
 }
 
 /// Scans a directory again from scratch, sub-directories included, and swaps
@@ -503,6 +607,91 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn largest_files_survive_aggregation() {
+        let base = std::env::temp_dir().join(format!("sqd-test-largest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("nested")).unwrap();
+        fs::create_dir_all(base.join("other/deeper")).unwrap();
+        let small = base.join("other/deeper/small.txt");
+        fs::write(&small, vec![1; 4096]).unwrap();
+        for i in 0..105 {
+            fs::write(base.join(i.to_string()), vec![1; 131_072]).unwrap();
+        }
+        let big = base.join("nested/big.bin");
+        fs::write(&big, vec![1; 524_288]).unwrap();
+        let limits = ScanLimits::default();
+        let mut t = scan_blocking(&base, limits, Arc::default());
+        let group = t.find_child(t.root, SMALL_FILES_NAME).unwrap();
+        assert_eq!(t.folded[&group].len(), TOP - limits.max_files_per_dir);
+        let top = Largest::new(&t, t.root).rows;
+        assert_eq!(top.len(), TOP);
+        assert_eq!(top[0].path, big);
+        assert!(top.windows(2).all(|pair| pair[0].size >= pair[1].size));
+
+        let folder = t.find_child(t.root, "other").unwrap();
+        let local = Largest::new(&t, folder).rows;
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].path, small);
+        assert_eq!(local[0].branch, t.find_child(folder, "deeper").unwrap());
+        // Removing the highest file must promote the next candidate.
+        let nested = t.find_child(t.root, "nested").unwrap();
+        t.remove(nested);
+        let remaining = Largest::new(&t, t.root);
+        assert_eq!(remaining.rows.len(), TOP);
+        assert!(remaining.rows.iter().all(|r| r.path != big));
+        let tree = Arc::new(RwLock::new(t));
+        let row = remaining.rows.iter().find(|r| r.node == group).unwrap();
+        let added = base.join("added.bin");
+        fs::write(&added, vec![1; 131_072]).unwrap();
+        assert!(RankedFile { path: added, ..*row }.resolve(&tree).is_none());
+        let id = row.resolve(&tree).unwrap();
+        assert_eq!(refill_after_delete(&tree.read().unwrap(), id), Some(0));
+        assert!(expand_small(&tree, group));
+        assert_eq!(tree.read().unwrap().get(0).files, 107);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn refresh_keeps_the_visible_file_limit() {
+        let base = std::env::temp_dir().join(format!("sqd-test-visible-limit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let limit = ScanLimits::default().max_files_per_dir;
+        for i in 0..limit { fs::write(base.join(format!("old-{i}")), vec![1; 65_536]).unwrap(); }
+        let tree = Arc::new(RwLock::new(scan_blocking(&base, ScanLimits::default(), Arc::default())));
+        for batch in 1..=3 {
+            for i in 0..limit { fs::write(base.join(format!("{batch}-{i}")), vec![1; (batch+1)*65_536]).unwrap(); }
+            refresh_dir(&tree, 0);
+            let t = tree.read().unwrap();
+            assert_eq!(t.children(0).filter(|id| t.get(*id).kind == Kind::File).count(), limit);
+            assert_eq!(t.get(0).files as usize, (batch+1)*limit);
+            assert_eq!(Largest::new(&t, 0).rows.len(), TOP.min((batch+1)*limit));
+        }
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unrepresentable_names_do_not_hide_ranked_files() {
+        use std::os::unix::ffi::OsStringExt;
+        let base = std::env::temp_dir().join(format!("sqd-test-encoding-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        for i in 0..100u8 {
+            let name = OsString::from_vec(vec![0xff, b'a' + i / 26, b'a' + i % 26]);
+            fs::write(base.join(name), vec![1; 65_536]).unwrap();
+        }
+        let valid = base.join("valid.bin");
+        fs::write(&valid, vec![1; 4096]).unwrap();
+        let t = scan_blocking(&base, ScanLimits::default(), Arc::default());
+        let rank = Largest::new(&t, 0);
+        assert_eq!(t.get(0).files, 101);
+        assert_eq!(rank.rows.len(), 1);
+        assert_eq!(rank.rows[0].path, valid);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn scans_fake_tree() {
         let base = std::env::temp_dir().join(format!("sqd-test-scan-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -525,7 +714,7 @@ mod tests {
         let base = std::env::temp_dir().join(format!("sqd-test-rescan-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(base.join("a/b")).unwrap();
-        fs::write(base.join("a/b/one.bin"), vec![1u8; 200_000]).unwrap();
+        fs::write(base.join("a/b/one.bin"), vec![1u8; 8192]).unwrap();
         fs::write(base.join("other.bin"), vec![1u8; 200_000]).unwrap();
         let tree: SharedTree = Arc::new(RwLock::new(scan_blocking(&base, ScanLimits::default(), Arc::new(Progress::default()))));
         let (a, before) = {
@@ -547,6 +736,9 @@ mod tests {
         assert_eq!(t.get(a).files, 2);
         assert!(t.get(t.root).size >= before + 300_000);
         assert_eq!(t.get(t.root).files, 3);
+        let top = Largest::new(&t, a).rows;
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[1].path, base.join("a/b/one.bin"));
         drop(t);
         fs::remove_dir_all(&base).unwrap();
     }

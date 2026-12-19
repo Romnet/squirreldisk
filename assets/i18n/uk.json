@@ -1,4 +1,8 @@
 {
+  "Largest files": "Найбільші файли",
+  "Top 100": "Топ-100",
+  "File changed or missing. Rescan the folder.": "Файл змінено або не знайдено. Проскануйте теку ще раз.",
+  "Folders": "Теки",
   "See what's using your disk space, and clean it up safely.": "Дізнайтеся, що займає місце на диску, і безпечно звільніть його.",
   "DISKS": "ДИСКИ",
   "No disks found": "Дисків не знайдено",

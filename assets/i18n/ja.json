@@ -1,4 +1,8 @@
 {
+  "Largest files": "サイズの大きいファイル",
+  "Top 100": "上位100",
+  "File changed or missing. Rescan the folder.": "ファイルが変更されたか、見つかりません。フォルダを再スキャンしてください。",
+  "Folders": "フォルダ",
   "See what's using your disk space, and clean it up safely.": "ディスク容量を何が使っているかを確認し、安全に整理します。",
   "DISKS": "ディスク",
   "No disks found": "ディスクが見つかりません",

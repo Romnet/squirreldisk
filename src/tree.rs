@@ -57,6 +57,50 @@ impl Node {
     }
 }
 
+/// Metadata captured only for files the user has selected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    identity: (u32, u32, u32),
+}
+
+impl FileStamp {
+    pub fn read(path: &std::path::Path) -> Option<Self> {
+        Self::inspect(path).map(|(stamp, _)| stamp)
+    }
+
+    pub fn inspect(path: &std::path::Path) -> Option<(Self, std::fs::Metadata)> {
+        #[cfg(windows)]
+        let (md, identity) = {
+            use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+            use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_OPEN_REPARSE_POINT};
+            let file = std::fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path).ok()?;
+            let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+            if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 { return None; }
+            (file.metadata().ok()?, (info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+        };
+        #[cfg(not(windows))]
+        let md = std::fs::symlink_metadata(path).ok()?;
+        if !md.is_file() { return None; }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some((Self {
+            len: md.len(),
+            modified: md.modified().ok(),
+            created: md.created().ok(),
+            #[cfg(unix)]
+            identity: (md.dev(), md.ino(), md.ctime(), md.ctime_nsec()),
+            #[cfg(windows)]
+            identity,
+        }, md))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
     Local,
@@ -81,6 +125,9 @@ pub struct Tree {
     pub root_path: String,
     pub sep: char,
     pub source: Source,
+    // Only the largest positive-size files folded into each SmallFiles node.
+    pub folded: HashMap<u32, Vec<(Box<str>, u64)>>,
+    pub pinned: HashMap<u32, FileStamp>,
     detached: usize,
 }
 
@@ -104,6 +151,8 @@ impl Tree {
             root_path: root_path.to_string(),
             sep,
             source,
+            folded: HashMap::new(),
+            pinned: HashMap::new(),
             detached: 0,
         }
     }
@@ -247,6 +296,18 @@ impl Tree {
         let n = self.get_mut(id);
         n.flags |= F_DETACHED;
         n.next_sibling = NONE;
+        // The arena keeps tombstones, but a rescan must release their file names.
+        if n.kind == Kind::Dir && (!self.folded.is_empty() || !self.pinned.is_empty()) {
+            let mut pending = vec![id];
+            while let Some(node) = pending.pop() {
+                self.folded.remove(&node);
+                self.pinned.remove(&node);
+                pending.extend(self.children(node).filter(|&c| matches!(self.get(c).kind, Kind::Dir | Kind::SmallFiles) || self.pinned.contains_key(&c)));
+            }
+        } else {
+            self.folded.remove(&id);
+            self.pinned.remove(&id);
+        }
         self.detached += 1;
         self.version += 1;
     }
@@ -327,20 +388,19 @@ impl Tree {
 
     /// Copies the subtree of `other`'s node `from` under `parent`, named `name`.
     pub fn graft_node(&mut self, parent: u32, other: &Tree, from: u32, name: &str) -> u32 {
-        let mut map: HashMap<u32, u32> = HashMap::new();
         let o_root = other.get(from);
         let new_root = self.add_child(parent, name, o_root.kind, o_root.size, o_root.files);
         self.get_mut(new_root).flags = o_root.flags;
-        map.insert(from, new_root);
-        let mut stack = vec![from];
-        while let Some(o) = stack.pop() {
-            let dst = map[&o];
+        let mut stack = vec![(from, new_root)];
+        while let Some((o, dst)) = stack.pop() {
+            if let Some(files) = other.folded.get(&o) {
+                self.folded.insert(dst, files.clone());
+            }
             for c in other.children(o) {
                 let cn = other.get(c);
                 let id = self.add_child(dst, &cn.name, cn.kind, cn.size, cn.files);
                 self.get_mut(id).flags = cn.flags;
-                map.insert(c, id);
-                stack.push(c);
+                stack.push((c, id));
             }
         }
         let (s, f) = (o_root.size, o_root.files);

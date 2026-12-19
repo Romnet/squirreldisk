@@ -8,7 +8,7 @@ use super::theme::{lerp_color, lighten, with_alpha, Theme};
 use super::widgets::{self, bold, cr, display, font, BtnStyle, Icon};
 use crate::i18n::{tr, tr_status, trf};
 use crate::safety::{Os, Rules};
-use crate::scan::local::expand_small;
+use crate::scan::local::{expand_small, Largest};
 use crate::sound::Sfx;
 use crate::tree::{fmt_count, fmt_size, Kind, Tree, F_EXPANDABLE, HIDDEN_RESERVED, HIDDEN_REST, HIDDEN_VOLUME_SUFFIX, NONE};
 use eframe::egui::{self, Align2, Color32, Id, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
@@ -87,6 +87,39 @@ fn view_label(t: &Tree, v: View) -> String {
     }
 }
 
+fn file_view(t: &Tree, file: u32, rows: usize) -> View {
+    let node = t.get(file).parent;
+    let kids = t.sorted_children(node);
+    if kids.len() <= rows { return View::node(node); }
+    // Each full page reserves its last row for “more items”.
+    let page = rows.saturating_sub(1).max(1);
+    let index = kids.iter().position(|&id| id == file).unwrap_or(0);
+    View { node, skip: index / page * page }
+}
+
+/// Keep both destinations in place when switching panel modes.
+fn panel_switch(ui: &mut Ui, rect: Rect, largest: bool, theme: &Theme) -> bool {
+    let p = ui.painter();
+    p.rect_filled(rect, cr(8.0), with_alpha(theme.text, 0.055));
+    let track = rect.shrink(2.0);
+    let half = track.width() * 0.5;
+    let id = Id::new("panel-mode");
+    let slide = ui.ctx().animate_bool_with_time(id, largest, 0.12);
+    let segment = |x: f32| Rect::from_min_size(track.min + Vec2::new(half * x, 0.0), Vec2::new(half, track.height()));
+    p.rect_filled(segment(slide), cr(6.0), with_alpha(theme.accent, 0.24));
+    let mut next = largest;
+    for (mode, label) in [(false, tr("Folders")), (true, tr("Top 100"))] {
+        let area = segment(if mode { 1.0 } else { 0.0 });
+        let resp = ui.interact(area, id.with(mode), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let color = if mode == largest || resp.hovered() { theme.text } else { theme.text_dim };
+        let font = bold(11.5);
+        let label = widgets::truncate(p, label, &font, area.width() - 4.0);
+        p.text(area.center(), Align2::CENTER_CENTER, label, font, color);
+        if resp.clicked() { next = mode; }
+    }
+    next
+}
+
 impl App {
     pub fn session_ui(&mut self, ui: &mut Ui, screen: Rect, si: usize) {
         let theme = self.theme.clone();
@@ -94,6 +127,7 @@ impl App {
         {
             let s = &mut self.sessions[si];
             let t = s.tree.read().unwrap();
+            s.collector.retain(|&id| t.is_alive(id));
             let mut v = s.view.node;
             while v != NONE && !t.is_alive(v) {
                 v = t.get(v).parent;
@@ -687,36 +721,56 @@ impl App {
             p.rect_filled(panel, cr(12.0), with_alpha(theme.surface, if theme.dark { 0.72 } else { 0.9 }));
             p.rect_stroke(panel, cr(12.0), Stroke::new(1.0, with_alpha(theme.stroke, 0.6)), egui::StrokeKind::Inside);
         }
+        let inner = panel.shrink2(Vec2::new(18.0, 16.0));
         let treemap_mode = self.settings.chart_style == "treemap";
-        let s = &self.sessions[si];
-        let pv = s.panel_view;
-        let selected = s.selected;
-        let list_hover_before = s.list_hover;
+        let s = &mut self.sessions[si];
         let t = s.tree.read().unwrap();
+        // Follow navigation, never the temporary chart hover preview.
+        let node = s.view.node;
+        let available = t.source.is_local() && !s.is_scanning() && !s.progress.cancelled()
+            && t.is_alive(node) && t.get(node).kind == Kind::Dir;
+        let switch_y = inner.top() + 33.0;
+        let list_y = switch_y + 31.0;
+        let toggle = Rect::from_min_size(Pos2::new(inner.right() - 126.0, switch_y), Vec2::new(126.0, 25.0));
+        let largest = available && panel_switch(ui, toggle, s.largest_view.is_some(), &theme);
+        if largest {
+            if s.largest_view.as_ref().is_none_or(|v| v.node != node || v.version != t.version) {
+                s.largest_view = Some(Largest::new(&t, node));
+            }
+        } else if s.largest_view.take().is_some() {
+            s.panel_view = s.view;
+            s.selected = None;
+        }
+        let pv = if largest { View::node(node) } else { s.panel_view };
+        let selected = s.selected;
         if !t.is_alive(pv.node) {
             return;
         }
-        let mut kids = t.sorted_children(pv.node);
-        if pv.skip > 0 {
-            kids = kids.split_off(pv.skip.min(kids.len()));
-        }
-        let total = sunburst::view_size(&t, pv).max(1);
+        let (kids, total) = if largest { (Vec::new(), t.get(node).size) } else { sunburst::view_children(&t, pv) };
         let title = if pv.node == t.root && pv.skip == 0 { s.title.clone() } else { view_label(&t, pv) };
         let files = t.get(pv.node).files;
-        let inner = panel.shrink2(Vec2::new(18.0, 16.0));
 
         // header
         let p = ui.painter().clone();
-        let size_txt = fmt_size(total);
-        let sg = p.layout_no_wrap(size_txt.clone(), display(20.0), theme.text);
+        let sg = p.layout_no_wrap(fmt_size(total), display(20.0), theme.text);
         let tw = inner.width() - sg.size().x - 14.0;
-        let tt = widgets::truncate(&p, &title, &display(18.0), tw);
+        let tt = widgets::truncate(&p, &title, &display(20.0), tw);
         p.text(inner.left_top() + Vec2::new(0.0, 2.0), Align2::LEFT_TOP, tt, display(20.0), theme.text);
         p.galley(Pos2::new(inner.right() - sg.size().x, inner.top() + 1.0), sg, theme.text);
+        let sub_pos = Pos2::new(inner.left(), switch_y + 5.0);
+        let sub_width = inner.width() - if available { toggle.width() + 10.0 } else { 0.0 };
+        let color_for = |id: u32| {
+            if treemap_mode { s.treemap.color_of(id as u64) } else { s.anim.anims.get(&(id as u64)).map(|a| a.color) }
+        };
         // live counts change fast: keep them compact until the scan is done
         let count = |n: u64| if s.is_scanning() { crate::tree::fmt_count_compact(n) } else { fmt_count(n) };
-        let sub = trf("{files} files · {items} items", &[("files", &count(files as u64)), ("items", &count(kids.len() as u64))]);
-        p.text(inner.left_top() + Vec2::new(0.0, 32.0), Align2::LEFT_TOP, sub, font(12.0), theme.text_faint);
+        let sub = if largest {
+            tr("Largest files").to_owned()
+        } else {
+            trf("{files} files · {items} items", &[("files", &count(files as u64)), ("items", &count(kids.len() as u64))])
+        };
+        let label = widgets::truncate(&p, &sub, &font(12.0), sub_width);
+        p.text(sub_pos, Align2::LEFT_TOP, label, font(12.0), theme.text_faint);
 
         // hidden space: say what it is
         let mut note_h = 0.0;
@@ -724,12 +778,12 @@ impl App {
             let text = tr("Space in use on the disk that is not in files the scan could read. It cannot be opened or deleted from here.");
             let g = p.layout(text.to_string(), font(12.0), theme.text_dim, inner.width());
             note_h = g.size().y + 10.0;
-            p.galley(inner.left_top() + Vec2::new(0.0, 56.0), g, theme.text_dim);
+            p.galley(Pos2::new(inner.left(), list_y - 2.0), g, theme.text_dim);
         }
 
         // rows
         let row_h = 30.0;
-        let top = inner.top() + 58.0 + note_h;
+        let top = list_y + note_h;
         let footer_h = if pv.node == t.root && matches!(s.target, Target::Volume(_)) { 64.0 } else { 26.0 };
         let avail = inner.bottom() - footer_h - top;
         let max_rows = ((avail / row_h).floor() as usize).max(1);
@@ -744,11 +798,12 @@ impl App {
             denied: bool,
             collected: bool,
         }
+
         let rows: Vec<Row> = kids[..show]
             .iter()
             .map(|&c| {
                 let n = t.get(c);
-                let color = (if treemap_mode { s.treemap.color_of(c as u64) } else { s.anim.anims.get(&(c as u64)).map(|a| a.color) }).unwrap_or(match n.kind {
+                let color = color_for(c).unwrap_or(match n.kind {
                     Kind::Dir | Kind::File => theme.wheel_at(0.0),
                     _ => theme.neutral,
                 });
@@ -761,26 +816,19 @@ impl App {
         } else {
             None
         };
-        let hovered_path = selected.or(list_hover_before).filter(|n| t.is_alive(*n) && t.get(*n).kind != Kind::Hidden).map(|n| t.path(n));
         let is_root_volume = pv.node == t.root && pv.skip == 0;
-        drop(t);
 
-        let mut new_hover = None;
-        let mut action: Option<(u32, Kind, u8)> = None; // 0 click, 1 double, 2 context
-        for (k, r) in rows.iter().enumerate() {
-            let rr = Rect::from_min_size(Pos2::new(inner.left() - 8.0, top + k as f32 * row_h), Vec2::new(inner.width() + 16.0, row_h - 2.0));
-            let id = Id::new(("row", si, r.node));
-            let resp = ui.interact(rr, id, Sense::click_and_drag());
-            let hl = resp.hovered() || selected == Some(r.node);
-            let h = ui.ctx().animate_bool_with_time(id.with("h"), hl, 0.1);
+        let paint = |ui: &Ui, r: &Row, rr: Rect, resp: &egui::Response, folder: Option<&str>| {
+            let hl = resp.hovered() || (folder.is_none() && selected == Some(r.node));
+            let h = ui.ctx().animate_bool_with_time(resp.id.with("h"), hl, 0.1);
             if resp.hovered() {
-                new_hover = Some(r.node);
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             let p = ui.painter();
             if h > 0.0 {
                 p.rect_filled(rr, cr(8.0), with_alpha(theme.surface_hi, h));
             }
+            let rr = rr.with_max_y(rr.top() + row_h - 2.0);
             let dot = Pos2::new(rr.left() + 16.0, rr.center().y - 1.0);
             match r.kind {
                 Kind::Dir => {
@@ -796,8 +844,14 @@ impl App {
             let tc = if r.collected { theme.text_faint } else if matches!(r.kind, Kind::SmallFiles | Kind::Hidden | Kind::Mount) { theme.text_dim } else { theme.text };
             let sz = fmt_size(r.size);
             let sw = p.layout_no_wrap(sz.clone(), bold(12.5), theme.text).size().x;
-            let lw = rr.width() - 44.0 - sw - 12.0 - if r.denied { 60.0 } else { 0.0 };
-            let lbl = widgets::truncate(p, &r.label, &font(13.0), lw);
+            let lw = rr.width() - 44.0 - sw - 12.0 - if r.denied { 60.0 } else if r.collected { 16.0 } else { 0.0 };
+            let lbl = if let Some(folder) = folder {
+                let path = truncate_middle(p, folder, &font(11.0), rr.width() - 44.0);
+                p.text(Pos2::new(rr.left() + 30.0, rr.center().y + 16.0), Align2::LEFT_CENTER, path, font(11.0), theme.text_dim);
+                truncate_middle(p, &r.label, &font(13.0), lw)
+            } else {
+                widgets::truncate(p, &r.label, &font(13.0), lw)
+            };
             p.text(Pos2::new(rr.left() + 30.0, rr.center().y - 1.0), Align2::LEFT_CENTER, lbl, font(13.0), tc);
             if r.denied {
                 p.text(Pos2::new(rr.right() - 16.0 - sw - 10.0, rr.center().y - 1.0), Align2::RIGHT_CENTER, tr("no access"), font(11.0), theme.warn);
@@ -806,6 +860,76 @@ impl App {
                 widgets::draw_icon(p, Icon::Acorn, Rect::from_center_size(Pos2::new(rr.right() - 16.0 - sw - 14.0, rr.center().y - 1.0), Vec2::splat(12.0)), theme.warn);
             }
             p.text(Pos2::new(rr.right() - 12.0, rr.center().y - 1.0), Align2::RIGHT_CENTER, sz, bold(12.5), lerp_color(theme.text_dim, theme.text, h));
+        };
+        if let Some(view) = &s.largest_view {
+            let height = row_h + 16.0;
+            let list = Rect::from_min_max(Pos2::new(inner.left(), list_y), inner.max).expand2(Vec2::new(8.0, 0.0));
+            let base = t.path_buf(node);
+            let mut action = None;
+            let mut hover = None;
+            ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
+                if view.rows.is_empty() {
+                    ui.painter().text(Pos2::new(list.center().x, list_y + 40.0), Align2::CENTER_CENTER, tr("Empty"), font(13.0), theme.text_faint);
+                    return;
+                }
+                egui::ScrollArea::vertical().id_salt(("largest", si, node)).show_rows(ui, height, view.rows.len(), |ui, range| {
+                    for file in &view.rows[range] {
+                        let path = &file.path;
+                        let parent = path.parent().unwrap_or(&base);
+                        let parent = parent.strip_prefix(&base).ok().filter(|p| !p.as_os_str().is_empty()).unwrap_or(parent);
+                        let row = Row {
+                            node: file.node, kind: Kind::File, size: file.size, denied: false,
+                            color: color_for(file.branch).unwrap_or_else(|| theme.wheel_at(0.0)),
+                            label: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                            collected: s.is_collected(&t, file.node),
+                        };
+                        let (_, rr) = ui.allocate_space(Vec2::new(ui.available_width(), height));
+                        let resp = ui.interact(rr, ui.id().with(path), Sense::click_and_drag())
+                            .on_hover_ui(|ui| { ui.label(path.display().to_string()); });
+                        if resp.hovered() { hover = Some(file.branch); }
+                        paint(ui, &row, rr.shrink2(Vec2::new(0.0, 1.0)), &resp, Some(&parent.to_string_lossy()));
+                        if resp.drag_started() || resp.clicked() || resp.secondary_clicked() {
+                            action = Some((file, row.color, resp));
+                        }
+                    }
+                });
+            });
+            drop(t);
+            s.list_hover = hover;
+            let Some((file, color, resp)) = action else { return };
+            let Some(id) = file.resolve(&s.tree) else {
+                self.toasts.push(tr("File changed or missing. Rescan the folder.").into(), theme.warn);
+                return;
+            };
+            let pos = resp.interact_pointer_pos().unwrap_or(resp.rect.center());
+            if resp.drag_started() {
+                self.begin_drag(si, id, color, pos);
+            } else if resp.secondary_clicked() {
+                self.ctx_menu = Some(CtxMenu { session: si, node: id, pos, opened: Instant::now() });
+            } else {
+                let view = file_view(&s.tree.read().unwrap(), id, max_rows);
+                s.largest_view = None;
+                s.list_hover = None;
+                s.navigate(view);
+                s.panel_view = view;
+                s.selected = Some(id);
+                self.sfx(Sfx::Blip);
+            }
+            return;
+        }
+        let hovered_path = selected.or(s.list_hover).filter(|n| t.is_alive(*n) && t.get(*n).kind != Kind::Hidden).map(|n| t.path(n));
+        drop(t);
+
+        let mut new_hover = None;
+        let mut action: Option<(u32, Kind, u8)> = None; // 0 click, 1 double, 2 context
+        for (k, r) in rows.iter().enumerate() {
+            let rr = Rect::from_min_size(Pos2::new(inner.left() - 8.0, top + k as f32 * row_h), Vec2::new(inner.width() + 16.0, row_h - 2.0));
+            let id = Id::new(("row", si, r.node));
+            let resp = ui.interact(rr, id, Sense::click_and_drag());
+            if resp.hovered() {
+                new_hover = Some(r.node);
+            }
+            paint(ui, r, rr, &resp, None);
             if resp.drag_started() && !matches!(r.kind, Kind::Hidden | Kind::Mount) {
                 let at = resp.interact_pointer_pos().unwrap_or(rr.center());
                 self.begin_drag(si, r.node, r.color, at);
@@ -1155,8 +1279,64 @@ fn cpu_mesh(painter: &egui::Painter, verts: &[f32], idx: &[u32]) {
 fn _unused(_: &Theme) {}
 
 #[cfg(test)]
-mod ctx_menu_tests {
+mod panel_tests {
     use super::ctx_menu_width;
+
+    #[test]
+    fn ranked_file_can_be_collected_without_collecting_its_siblings() {
+        use super::super::app::{Session, Target};
+        use std::fs;
+
+        let base = std::env::temp_dir().join(format!("sqd-test-collect-{}", std::process::id()));
+        let folder = base.join("nested");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("first.bin"), vec![1; 8192]).unwrap();
+        fs::write(folder.join("second.bin"), vec![1; 8192]).unwrap();
+        let mut s = Session::new(Target::Folder(base.clone()));
+        let start = std::time::Instant::now();
+        while s.is_scanning() {
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let top = || super::Largest::new(&s.tree.read().unwrap(), 0);
+        let row = &top().rows[1];
+        let total = s.tree.read().unwrap().get(0).size;
+        let id = row.resolve(&s.tree).unwrap();
+        let same = &top().rows[1];
+        assert_eq!(same.path, row.path);
+        assert_eq!(same.resolve(&s.tree), Some(id));
+        assert!(s.collect(id));
+        let dir = s.tree.read().unwrap().get(id).parent;
+        let refresh = || crate::scan::local::refresh_dir(&s.tree, dir);
+        assert_eq!(s.collected_size(), row.size);
+        {
+            let t = s.tree.read().unwrap();
+            assert_eq!((t.get(0).size, t.get(0).files), (total, 2));
+        }
+        // The collector must outlive a file's place in the ranking.
+        for i in 0..110 {
+            let size = if i < 10 { 65_536 } else { 16_384 };
+            fs::write(folder.join(i.to_string()), vec![1; size]).unwrap();
+        }
+        refresh();
+        let t = s.tree.read().unwrap();
+        assert!(super::Largest::new(&t, dir).rows.iter().all(|r| r.path != row.path));
+        let page = super::file_view(&t, id, 10);
+        assert!(super::sunburst::view_children(&t, page).0.iter().take(9).any(|&item| item == id));
+        drop(t);
+        assert_eq!(s.collected_size(), row.size);
+        // A new file of the same size must not inherit the old deletion candidate.
+        let replacement = folder.join("replacement.bin");
+        fs::write(&replacement, vec![2; 8192]).unwrap();
+        fs::remove_file(&row.path).unwrap();
+        fs::rename(replacement, &row.path).unwrap();
+        refresh();
+        assert_eq!(s.collected_size(), 0);
+        assert!(!s.tree.read().unwrap().is_alive(id));
+        assert!(same.resolve(&s.tree).is_none());
+        fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn context_menu_fits_its_labels() {

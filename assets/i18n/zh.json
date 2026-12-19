@@ -1,4 +1,8 @@
 {
+  "Largest files": "最大的文件",
+  "Top 100": "前 100 项",
+  "File changed or missing. Rescan the folder.": "文件已更改或不存在。请重新扫描文件夹。",
+  "Folders": "文件夹",
   "See what's using your disk space, and clean it up safely.": "查看磁盘空间被什么占用，并安全地清理。",
   "DISKS": "磁盘",
   "No disks found": "未找到磁盘",

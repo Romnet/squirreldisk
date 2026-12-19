@@ -1,4 +1,8 @@
 {
+  "Largest files": "सबसे बड़ी फ़ाइलें",
+  "Top 100": "शीर्ष 100",
+  "File changed or missing. Rescan the folder.": "फ़ाइल बदल गई है या नहीं मिल रही है। फ़ोल्डर फिर से स्कैन करें।",
+  "Folders": "फ़ोल्डर",
   "See what's using your disk space, and clean it up safely.": "देखें कि आपकी डिस्क की जगह किसमें लगी है, और उसे सुरक्षित रूप से साफ़ करें।",
   "DISKS": "डिस्क",
   "No disks found": "कोई डिस्क नहीं मिली",

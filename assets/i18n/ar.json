@@ -1,4 +1,8 @@
 {
+  "Largest files": "أكبر الملفات",
+  "Top 100": "أكبر 100",
+  "File changed or missing. Rescan the folder.": "تغيّر الملف أو لم يعد موجودًا. أعد فحص المجلد.",
+  "Folders": "المجلدات",
   "See what's using your disk space, and clean it up safely.": "اعرف ما الذي يشغل مساحة القرص، ونظّفه بأمان.",
   "DISKS": "الأقراص",
   "No disks found": "لم يتم العثور على أقراص",

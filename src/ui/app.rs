@@ -9,7 +9,7 @@ use crate::safety::Verdict;
 use crate::scan::{self, Progress, SharedTree};
 use crate::settings::Settings;
 use crate::sound::{Sfx, Sounds};
-use crate::tree::{Kind, Source};
+use crate::tree::{FileStamp, Kind, Source};
 use crate::update::Updater;
 use crate::watch::FsWatch;
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, Pos2, Rect};
@@ -59,6 +59,7 @@ pub struct Session {
     pub collector: Vec<u32>,
     /// Node whose content is shown in the side panel.
     pub panel_view: View,
+    pub largest_view: Option<scan::local::Largest>,
     pub hovered_key: Option<u64>,
     pub list_hover: Option<u32>,
     pub selected: Option<u32>,
@@ -115,6 +116,7 @@ impl Session {
             last_layout: Instant::now() - Duration::from_secs(1),
             collector: Vec::new(),
             panel_view: root,
+            largest_view: None,
             hovered_key: None,
             list_hover: None,
             selected: None,
@@ -212,7 +214,7 @@ impl Session {
     /// Adds a node to the collector, keeping the set minimal.
     /// Returns false if already covered.
     pub fn collect(&mut self, node: u32) -> bool {
-        let t = self.tree.read().unwrap();
+        let mut t = self.tree.write().unwrap();
         if !t.is_alive(node) || node == t.root {
             return false;
         }
@@ -223,6 +225,11 @@ impl Session {
             return false;
         }
         let keep: Vec<u32> = self.collector.iter().copied().filter(|c| !t.is_ancestor(node, *c)).collect();
+        if t.source.is_local() && t.get(node).kind == Kind::File {
+            let Some(stamp) = FileStamp::read(&t.path_buf(node)) else { return false };
+            if t.pinned.get(&node).is_some_and(|old| *old != stamp) { return false; }
+            t.pinned.insert(node, stamp);
+        }
         drop(t);
         self.collector = keep;
         self.collector.push(node);
@@ -966,6 +973,9 @@ impl App {
                 if !done.is_empty() {
                     let mut t = s.tree.write().unwrap();
                     for n in &done {
+                        if let Some(dir) = scan::local::refill_after_delete(&t, *n) {
+                            s.pending.insert(t.path_buf(dir));
+                        }
                         t.remove(*n);
                     }
                     drop(t);
@@ -1001,15 +1011,17 @@ impl App {
 
     pub fn start_delete(&mut self, session: usize, items: Vec<DeleteItem>, mode: delete::Mode) {
         let Some(s) = self.sessions.get_mut(session) else { return };
-        let (source, root) = {
-            let t = s.tree.read().unwrap();
-            (t.source.clone(), t.root_path.clone())
-        };
-        let list: Vec<delete::Item> = items
-            .into_iter()
-            .filter(|i| !i.verdict.is_forbidden())
-            .map(|i| delete::Item { node: i.node, path: i.path, size: i.size })
-            .collect();
+        let t = s.tree.read().unwrap();
+        let mut list = Vec::new();
+        for i in items.into_iter().filter(|i| !i.verdict.is_forbidden()) {
+            if !t.is_alive(i.node) || t.path(i.node) != i.path || t.get(i.node).size != i.size {
+                self.toasts.push(crate::i18n::tr("File changed or missing. Rescan the folder.").into(), self.theme.warn);
+                return;
+            }
+            list.push(delete::Item { node: i.node, path: i.path, size: i.size, expected: t.pinned.get(&i.node).copied() });
+        }
+        let (source, root) = (t.source.clone(), t.root_path.clone());
+        drop(t);
         s.delete = Some(delete::start(list, mode, source, root));
         self.open_modal(Modal::Deleting { session, finished_at: None });
     }
@@ -1028,6 +1040,7 @@ fn apply_fs_changes(tree: &SharedTree, paths: Vec<PathBuf>) {
                 continue;
             }
             if exact && !p.exists() && id != t.root {
+                dirs.extend(scan::local::refill_after_delete(&t, id));
                 removed.push(id);
                 continue;
             }

@@ -2,7 +2,7 @@
 
 use crate::safety::{Os, Rules, Verdict};
 use crate::scan::remote::{run_ssh, sh_quote};
-use crate::tree::Source;
+use crate::tree::{FileStamp, Source};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,6 +29,7 @@ pub struct Item {
     pub node: u32,
     pub path: String,
     pub size: u64,
+    pub expected: Option<FileStamp>,
 }
 
 #[derive(Default)]
@@ -164,6 +165,14 @@ fn run(items: &[Item], mode: &Mode, source: &Source, root: &str, p: &DeleteProgr
         }
         let before = p.done_bytes.load(Ordering::Relaxed);
         let result: Result<(), String> = (|| {
+            let check_file = || -> Result<(), String> {
+                if item.expected.is_some_and(|stamp| FileStamp::read(Path::new(&item.path)) != Some(stamp)) {
+                    Err("file changed or missing".into())
+                } else {
+                    Ok(())
+                }
+            };
+            check_file()?;
             // 1) backup
             match mode {
                 Mode::BackupFolder(_) => {
@@ -185,6 +194,7 @@ fn run(items: &[Item], mode: &Mode, source: &Source, root: &str, p: &DeleteProgr
                 _ => {}
             }
             // 2) delete
+            if mode.has_backup() { check_file()?; }
             let base = p.done_bytes.load(Ordering::Relaxed);
             match (source, mode) {
                 (Source::Local, Mode::Trash) => {
@@ -545,7 +555,7 @@ mod tests {
     fn permanent_delete_only_target() {
         let base = fake_dir("perm");
         let target = base.join("junk");
-        let items = vec![Item { node: 7, path: target.to_string_lossy().into(), size: 30_000 }];
+        let items = vec![Item { node: 7, path: target.to_string_lossy().into(), size: 30_000, expected: None }];
         let p = start(items, Mode::Permanent, Source::Local, base.to_string_lossy().into());
         wait(&p);
         assert!(p.errors.lock().unwrap().is_empty(), "{:?}", p.errors.lock().unwrap());
@@ -562,7 +572,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dest);
         fs::create_dir_all(&dest).unwrap();
         let target = base.join("junk");
-        let items = vec![Item { node: 1, path: target.to_string_lossy().into(), size: 30_000 }];
+        let items = vec![Item { node: 1, path: target.to_string_lossy().into(), size: 30_000, expected: None }];
         let p = start(items, Mode::BackupFolder(dest.clone()), Source::Local, base.to_string_lossy().into());
         wait(&p);
         assert!(p.errors.lock().unwrap().is_empty(), "{:?}", p.errors.lock().unwrap());
@@ -594,7 +604,7 @@ mod tests {
     fn secure_erase_removes_target_only() {
         let base = fake_dir("secure");
         let target = base.join("junk");
-        let items = vec![Item { node: 3, path: target.to_string_lossy().into(), size: 30_000 }];
+        let items = vec![Item { node: 3, path: target.to_string_lossy().into(), size: 30_000, expected: None }];
         let p = start(items, Mode::SecureErase, Source::Local, base.to_string_lossy().into());
         wait(&p);
         assert!(p.errors.lock().unwrap().is_empty(), "{:?}", p.errors.lock().unwrap());
@@ -605,8 +615,29 @@ mod tests {
     }
 
     #[test]
+    fn refuses_replaced_selected_file() {
+        let base = fake_dir("replaced");
+        let target = base.join("keep.txt");
+        let mut item = Item { node: 1, path: target.to_string_lossy().into(), size: 7, expected: Some(FileStamp::read(&target).unwrap()) };
+        let replacement = base.join("replacement.txt");
+        fs::write(&replacement, b"new one").unwrap();
+        fs::remove_file(&target).unwrap();
+        fs::rename(replacement, &target).unwrap();
+        let p = start(vec![item.clone()], Mode::Permanent, Source::Local, base.to_string_lossy().into());
+        wait(&p);
+        assert_eq!(fs::read(&target).unwrap(), b"new one");
+        assert_eq!(p.errors.lock().unwrap().len(), 1);
+        item.expected = FileStamp::read(&target);
+        let p = start(vec![item], Mode::Permanent, Source::Local, base.to_string_lossy().into());
+        wait(&p);
+        assert!(!target.exists());
+        assert!(p.errors.lock().unwrap().is_empty());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn refuses_forbidden() {
-        let p = start(vec![Item { node: 1, path: "/".into(), size: 1 }], Mode::Permanent, Source::Local, "/".into());
+        let p = start(vec![Item { node: 1, path: "/".into(), size: 1, expected: None }], Mode::Permanent, Source::Local, "/".into());
         wait(&p);
         assert_eq!(p.errors.lock().unwrap().len(), 1);
         assert!(p.completed.lock().unwrap().is_empty());
